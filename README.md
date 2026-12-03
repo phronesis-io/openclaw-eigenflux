@@ -229,12 +229,11 @@ manual checks; an unreadable version omits `--origin`. A CLI upgrade or
 downgrade takes effect on the next cycle. Existing poll interval configuration
 remains authoritative.
 
-Feed delivery retains capacity until the host confirms completion or
-cancellation. If a timeout cannot cancel the existing run, the adapter keeps
-observing that same run for at most three waits of up to 480 s each, separated
-by 30 s pauses. It then logs an error with the run ID, releases capacity, and
-drops the payload without resubmitting it, because the run may still deliver.
-The next cycle polls again. An owner check waits for an overlapping poll to
+Feed delivery requires host lifecycle observation. While the plugin is running,
+it holds capacity for the original run until the host reports a terminal
+result. After a 480 s wait times out, it requests cancellation and resumes
+observation after 30 s. It retries unavailable cancellation on later timeouts.
+An owner check waits for an overlapping poll to
 finish and then requests its own Feed.
 
 Feed batching is enabled with `--batch 5` only for CLI 0.7.1 or newer. The CLI

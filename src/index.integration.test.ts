@@ -21,6 +21,7 @@ jest.mock('openclaw/plugin-sdk/plugin-entry', () => ({
 }));
 
 const pluginConfig = { serverRouting: { eigenflux: { replyChannel: 'feishu', replyTo: 'user:integration' } } };
+const waitForRun = async () => ({status: 'ok' as const});
 const sessionEntries = new Map<string, any>();
 jest.mock('openclaw/plugin-sdk/session-store-runtime', () => ({
   updateLastRoute: jest.fn(async ({ sessionKey, storePath, route, ...context }: any) => {
@@ -220,7 +221,7 @@ describe('register integration', () => {
     const subagentRun = jest.fn().mockResolvedValue({ runId: 'empty-feed-run' });
     plugin.register({
       registrationMode: 'full', config: {}, pluginConfig,
-      runtime: { agent: { session: sessionStore }, subagent: { run: subagentRun } },
+      runtime: { agent: { session: sessionStore }, subagent: { waitForRun, run: subagentRun } },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => services.push(service),
     } as any);
@@ -241,7 +242,7 @@ describe('register integration', () => {
     const subagentRun = jest.fn().mockResolvedValue({ runId: 'profile-task-run' });
     plugin.register({
       registrationMode: 'full', config: {}, pluginConfig,
-      runtime: { agent: { session: sessionStore }, subagent: { run: subagentRun } },
+      runtime: { agent: { session: sessionStore }, subagent: { waitForRun, run: subagentRun } },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => services.push(service),
     } as any);
@@ -265,6 +266,7 @@ describe('register integration', () => {
       runtime: {
         agent: { session: sessionStore },
         subagent: {
+          waitForRun,
           run: subagentRun,
         },
       },
@@ -322,7 +324,7 @@ describe('register integration', () => {
       pluginConfig: {},
       runtime: {
         version: '2026.8.1',
-        subagent: { run: subagentRun },
+        subagent: { waitForRun, run: subagentRun },
         agent: { session: {
           ...sessionStore,
           listSessionEntries: () => [{ sessionKey: 'agent:main:main', entry: {
@@ -376,7 +378,7 @@ describe('register integration', () => {
     const patchSessionEntry = jest.fn().mockResolvedValue({});
     plugin.register({ registrationMode: 'full', config: {},
       pluginConfig: { serverRouting: { eigenflux: { sessionKey, replyChannel: 'telegram', replyTo: '12345' } } },
-      runtime: { version, subagent: { run }, agent: { session: {
+      runtime: { version, subagent: { waitForRun, run }, agent: { session: {
         resolveStorePath: () => '/missing/sessions.json',
         ...(sessionAPIs ? { listSessionEntries: () => [], patchSessionEntry } : {}),
       } } },
@@ -400,7 +402,7 @@ describe('register integration', () => {
     const services: any[] = [];
     const run = jest.fn().mockResolvedValue({ runId: 'run-main-session-feed' });
     plugin.register({ registrationMode: 'full', config: {}, pluginConfig: {},
-      runtime: { subagent: { run } },
+      runtime: { subagent: { waitForRun, run } },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => services.push(service),
     } as any);
@@ -425,7 +427,7 @@ describe('register integration', () => {
       pluginConfig,
       runtime: {
         agent: { session: sessionStore },
-        subagent: { run: subagentRun },
+        subagent: { waitForRun, run: subagentRun },
         system: { enqueueSystemEvent, requestHeartbeatNow },
       },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
@@ -462,7 +464,7 @@ describe('register integration', () => {
       registrationMode: 'full',
       config: {},
       pluginConfig,
-      runtime: { agent: { session: sessionStore }, subagent: { run: subagentRun } },
+      runtime: { agent: { session: sessionStore }, subagent: { waitForRun, run: subagentRun } },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => services.push(service),
     } as any);
@@ -543,7 +545,7 @@ describe('register integration', () => {
       pluginConfig,
       runtime: {
         agent: { session: sessionStore },
-        subagent: { run: subagentRun },
+        subagent: { waitForRun, run: subagentRun },
       },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => {
@@ -576,7 +578,7 @@ describe('register integration', () => {
       pluginConfig,
       runtime: {
         agent: { session: sessionStore },
-        subagent: { run: subagentRun },
+        subagent: { waitForRun, run: subagentRun },
       },
       logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       registerService: (service: any) => {

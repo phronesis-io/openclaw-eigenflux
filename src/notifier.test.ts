@@ -12,7 +12,6 @@ jest.mock('./session-route-memory', () => ({
 }));
 
 import { EigenFluxNotifier } from './notifier';
-import { UnconfirmedFeedDeliveryError } from './feed-push-scheduler';
 
 const sessionStoreSdkMock: {
   updateLastRoute?: jest.Mock;
@@ -1200,7 +1199,7 @@ describe('Feed run observation bound', () => {
   test.each([
     ['without runtime.tasks.runs', undefined],
     ['when the task is not listed', {runs: {bindSession: () => ({list: () => [], cancel: jest.fn()})}}],
-  ])('gives up after the observation cap %s and releases the delivery slot', async (_label, tasks) => {
+  ])('retains capacity beyond three rounds %s until the host confirms completion', async (_label, tasks) => {
     jest.useFakeTimers();
     const spies = {info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn()};
     const run = jest.fn().mockResolvedValue({runId: 'feed-stuck'});
@@ -1218,19 +1217,18 @@ describe('Feed run observation bound', () => {
       await jest.advanceTimersByTimeAsync(3 * ROUND_MS + PAUSE_MS);
       expect(settled).toBe(false);
       await jest.advanceTimersByTimeAsync(PAUSE_MS);
-      const error = await outcome;
-      expect(error).toBeInstanceOf(UnconfirmedFeedDeliveryError);
-      expect(waitForRun).toHaveBeenCalledTimes(3);
+      expect(settled).toBe(false);
+      const next = notifier.deliver('next payload', {lane: 'subagent'});
+      await jest.advanceTimersByTimeAsync(0);
       expect(run).toHaveBeenCalledTimes(1);
-      expect(spies.error).toHaveBeenCalledWith(expect.stringMatching(
-        /unconfirmed after 3 observation rounds and cancellation was unavailable.*run_id=feed-stuck/));
-
-      // The process-wide slot is free: an unrelated delivery completes and the
-      // stuck run is never resubmitted.
-      run.mockResolvedValue({runId: 'pm-next'});
-      waitForRun.mockImplementation(async () => ({status: 'ok'}) as any);
-      await expect(notifier.deliver('pm', {persistentSessionKey: 'agent:main:eigenflux:pm:1'})).resolves.toBe(true);
-      expect(run.mock.calls.filter(([params]) => params.message === 'same payload')).toHaveLength(1);
+      waitForRun.mockImplementation(async () => ({status: 'ok'}));
+      run.mockResolvedValue({runId: 'feed-next'});
+      await jest.advanceTimersByTimeAsync(PAUSE_MS);
+      expect(await delivery).toBe(true);
+      expect(await next).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(waitForRun.mock.calls.map(([params]) => (params as {runId?: string}).runId))
+        .toEqual(['feed-stuck', 'feed-stuck', 'feed-stuck', 'feed-stuck', 'feed-next']);
     } finally { jest.useRealTimers(); }
   });
 
@@ -1250,4 +1248,29 @@ describe('Feed run observation bound', () => {
       expect(run).toHaveBeenCalledTimes(1);
     } finally { jest.useRealTimers(); }
   });
+});
+
+test('Feed requires lifecycle observation before submission', async () => {
+  const run = jest.fn();
+  const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run}} as any}), createLogger(), createConfig());
+  await expect(notifier.deliver('payload', {lane: 'subagent'})).resolves.toBe(false);
+  expect(run).not.toHaveBeenCalled();
+});
+
+test('Feed waits for a terminal result after the host accepts cancellation', async () => {
+  jest.useFakeTimers();
+  const run = jest.fn().mockResolvedValue({runId: 'pending-cancel'});
+  const waitForRun = jest.fn().mockResolvedValueOnce({status: 'timeout'})
+    .mockResolvedValueOnce({status: 'timeout'}).mockResolvedValue({status: 'error', error: 'cancelled'});
+  const cancel = jest.fn().mockResolvedValue({found: true, cancelled: true});
+  const tasks = {runs: {bindSession: () => ({list: () => [{id: 'task', runId: 'pending-cancel'}], cancel})}};
+  const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}, tasks} as any}), createLogger(), createConfig());
+  try {
+    const delivery = notifier.deliver('payload', {lane: 'subagent'});
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await delivery).toBe(false);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(waitForRun).toHaveBeenCalledTimes(3);
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally { jest.useRealTimers(); }
 });
