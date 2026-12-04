@@ -955,6 +955,24 @@ describe('register unit', () => {
     expect(versionCall).toBeDefined();
   });
 
+  test('Feed recovery requires the host owner and an exact run ID', async () => {
+    discoverServersMock.mockResolvedValue({kind: 'ok', servers: [
+      {name: 'eigenflux', endpoint: 'http://127.0.0.1:18080', current: true},
+    ]});
+    const {default: plugin} = await import('./index');
+    const commands: any[] = [];
+    plugin.register({
+      registrationMode: 'full', config: {}, pluginConfig: {}, runtime: {}, logger: createLogger(),
+      registerService: jest.fn(), registerCommand: (command: any) => commands.push(command),
+      registerHook: jest.fn(), on: jest.fn(),
+    } as any);
+    const {handler} = commands[0];
+    expect((await handler({args: 'feed-recover run-1', isAuthorizedSender: true})).text).toContain('requires the OpenClaw owner');
+    expect(discoverServersMock).not.toHaveBeenCalled();
+    expect((await handler({args: 'feed-recover', senderIsOwner: true})).text).toContain('<run-id>');
+    expect((await handler({args: 'feed-recover run-1 --server eigenflux', senderIsOwner: true})).text).toContain('No unconfirmed Feed run');
+  });
+
   test('lazy discovery returns install instructions when CLI is not installed', async () => {
     discoverServersMock.mockResolvedValue({ kind: 'not_installed', bin: 'eigenflux' });
 

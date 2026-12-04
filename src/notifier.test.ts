@@ -1274,3 +1274,39 @@ test('Feed waits for a terminal result after the host accepts cancellation', asy
     expect(run).toHaveBeenCalledTimes(1);
   } finally { jest.useRealTimers(); }
 });
+
+test('Feed requests cancellation at its deadline when lifecycle queries keep failing', async () => {
+  jest.useFakeTimers();
+  const run = jest.fn().mockResolvedValue({runId: 'offline'});
+  const waitForRun = jest.fn().mockRejectedValue(new Error('gateway unavailable'));
+  const cancel = jest.fn().mockResolvedValue({found: true, cancelled: true});
+  const tasks = {runs: {bindSession: () => ({list: () => [{id: 'task', runId: 'offline'}], cancel})}};
+  const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}, tasks} as any}), createLogger(), createConfig());
+  try {
+    const delivery = notifier.deliver('payload', {lane: 'subagent'});
+    await jest.advanceTimersByTimeAsync(479_999);
+    expect(cancel).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    waitForRun.mockResolvedValue({status: 'error', error: 'cancelled'});
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(await delivery).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally { jest.useRealTimers(); }
+});
+
+test('Feed enforces its initial deadline when the host ignores the wait timeout', async () => {
+  jest.useFakeTimers();
+  const run = jest.fn().mockResolvedValue({runId: 'stalled'});
+  const waitForRun = jest.fn().mockReturnValue(new Promise(() => {}));
+  const cancel = jest.fn().mockResolvedValue({found: true, cancelled: true});
+  const tasks = {runs: {bindSession: () => ({list: () => [{id: 'task', runId: 'stalled'}], cancel})}};
+  const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}, tasks} as any}), createLogger(), createConfig());
+  try {
+    const delivery = notifier.deliver('payload', {lane: 'subagent'});
+    await jest.advanceTimersByTimeAsync(480_000);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    notifier.stopFeedObservation();
+    expect(await delivery).toBe(false);
+  } finally { jest.useRealTimers(); }
+});

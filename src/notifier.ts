@@ -137,8 +137,7 @@ const SUBAGENT_QUEUE_TIMEOUT_MS = 300_000;
 // queue + execution budget without relying on the ephemeral task registry.
 const SUBAGENT_TOTAL_WAIT_TIMEOUT_MS =
   SUBAGENT_QUEUE_TIMEOUT_MS + SUBAGENT_WAIT_TIMEOUT_MS;
-// A Feed run that cannot be cancelled is observed for at most this many full
-// waits, separated by a pause, before its delivery capacity is released.
+// Pause between lifecycle observations of the same unresolved Feed run.
 const FEED_OBSERVATION_PAUSE_MS = 30_000;
 // Host run results are ephemeral. Bound unknown outcomes so a lost completion
 // cannot permanently suppress later authentication reminders.
@@ -231,6 +230,7 @@ export class EigenFluxNotifier {
   private readonly logger: Logger;
   private readonly config: EigenFluxNotifierConfig;
   private readonly pendingCleanups: Promise<void>[] = [];
+  private readonly heldFeedRuns = new Map<string, {sessionKey: string; release: () => void}>();
   private pendingConfirmedDelivery?: PendingConfirmedDelivery;
 
   constructor(api: OpenClawPluginApi, logger: Logger, config: EigenFluxNotifierConfig) {
@@ -769,6 +769,7 @@ export class EigenFluxNotifier {
       this.logger.info(
         `Attempting runtime.subagent delivery: ${formatRouteForLog(route)}, deliver=${deliver}, lane=${lane}`
       );
+      const submittedAt = Date.now();
       const submitted = await runtimeSubagent.run({
         sessionKey: route.sessionKey,
         message,
@@ -782,7 +783,7 @@ export class EigenFluxNotifier {
       if (typeof runtimeSubagent.waitForRun === 'function') {
         const waited: { status: 'ok' | 'error' | 'timeout'; error?: string; unconfirmed?: boolean } =
           lane === 'subagent'
-            ? await this.waitForFeedRun(route.sessionKey, runId)
+            ? await this.waitForFeedRun(route.sessionKey, runId, submittedAt)
             : await this.waitForRunFromExecutionStart(route.sessionKey, runId);
         if (waited.status === 'error') {
           return {
@@ -831,53 +832,123 @@ export class EigenFluxNotifier {
    */
   private async waitForRunFromExecutionStart(
     _sessionKey: string,
-    runId: string
+    runId: string,
+    timeoutMs = SUBAGENT_TOTAL_WAIT_TIMEOUT_MS
   ): Promise<{ status: 'ok' | 'error' | 'timeout'; error?: string }> {
     const waitForRun = this.runtime.subagent?.waitForRun;
     if (typeof waitForRun !== 'function') {
       return { status: 'ok' };
     }
 
-    return waitForRun({ runId, timeoutMs: SUBAGENT_TOTAL_WAIT_TIMEOUT_MS });
+    return waitForRun({ runId, timeoutMs });
+  }
+
+  private feedTaskState(sessionKey: string, runId: string): string | undefined {
+    try {
+      return this.runtime.tasks?.runs?.bindSession?.({sessionKey}).list()
+        .find(task => task.runId === runId)?.status;
+    } catch {
+      return undefined;
+    }
+  }
+
+  recoverFeedRun(runId: string): string {
+    const held = this.heldFeedRuns.get(runId);
+    if (!held) return 'No unconfirmed Feed run matches that ID on this server.';
+    const state = this.feedTaskState(held.sessionKey, runId);
+    if (state === 'queued' || state === 'running') return `Host still reports run_id=${runId} as ${state}.`;
+    this.logger.warn(`Owner confirmed Feed run stopped: run_id=${runId}, session=${held.sessionKey}`);
+    held.release();
+    return `Releasing delivery capacity for run_id=${runId}; its payload will not be retried.`;
   }
 
   // Keep the delivery permit until the host reports the original run's outcome.
   private async waitForFeedRun(
     sessionKey: string,
-    runId: string
-  ): Promise<{status: 'ok' | 'error'; error?: string}> {
+    runId: string,
+    submittedAt: number
+  ): Promise<{status: 'ok' | 'error'; error?: string; unconfirmed?: boolean}> {
     const signal = this.feedObservation.signal;
     let cancellationRequested = false;
-    while (!signal.aborted) {
-      let stop!: () => void;
-      let timer: NodeJS.Timeout | undefined;
-      const stopped = new Promise<never>((_, reject) => {
-        stop = () => reject(new Error('Feed observation stopped'));
-        signal.addEventListener('abort', stop, {once: true});
-      });
-      try {
+    let cancellationAttempted = false;
+    const observationEnded = new AbortController();
+    let terminalResult: {status: 'ok' | 'error'; error?: string} | undefined;
+    let taskProbe: NodeJS.Timeout | undefined;
+    const probe = () => {
+      const state = this.feedTaskState(sessionKey, runId);
+      if (state === 'succeeded') terminalResult = {status: 'ok'};
+      if (state === 'failed') terminalResult = {status: 'error', error: 'Host task failed'};
+      if (terminalResult) observationEnded.abort();
+    };
+    try {
+      while (!signal.aborted) {
+        if (observationEnded.signal.aborted) break;
+        let stop!: () => void;
+        let timer: NodeJS.Timeout | undefined;
+        const stopped = new Promise<never>((_, reject) => {
+          stop = () => reject(new Error('Feed observation stopped'));
+          signal.addEventListener('abort', stop, {once: true});
+          observationEnded.signal.addEventListener('abort', stop, {once: true});
+        });
         try {
-          const result = await Promise.race([this.waitForRunFromExecutionStart(sessionKey, runId), stopped]);
-          if (result.status !== 'timeout') return {status: result.status, error: result.error};
-          if (!cancellationRequested) {
+          let timedOut = false;
+          try {
+            const remaining = submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now();
+            const timeoutMs = cancellationAttempted ? SUBAGENT_TOTAL_WAIT_TIMEOUT_MS : Math.max(1, remaining);
+            const wait = this.waitForRunFromExecutionStart(sessionKey, runId, timeoutMs);
+            // Bound the initial observation even when the gateway ignores timeoutMs.
+            let expired = false;
+            const deadline = !cancellationAttempted && new Promise<{status: 'timeout'}>(resolve => {
+              timer = setTimeout(() => { expired = true; resolve({status: 'timeout'}); }, timeoutMs);
+              timer.unref?.();
+            });
+            if (deadline) {
+              void wait.then(result => {
+                if (expired && result.status !== 'timeout') {
+                  terminalResult = {status: result.status, error: result.error};
+                  observationEnded.abort();
+                }
+              }, () => {});
+            }
+            const result = await Promise.race(deadline ? [wait, stopped, deadline] : [wait, stopped]);
+            if (result.status !== 'timeout') return {status: result.status, error: result.error};
+            timedOut = true;
+          } catch (error) {
+            if (signal.aborted || observationEnded.signal.aborted) break;
+            this.logger.warn(`Feed completion unavailable for run_id=${runId}: ${formatError(error)}`);
+          }
+          if (timer) clearTimeout(timer);
+          if (!this.heldFeedRuns.has(runId)) {
+            taskProbe = setInterval(probe, FEED_OBSERVATION_PAUSE_MS);
+            taskProbe.unref?.();
+            this.heldFeedRuns.set(runId, {sessionKey, release: () => observationEnded.abort()});
+            this.logger.warn(`Unconfirmed Feed run holds a process-wide background delivery slot: run_id=${runId}, server=${this.config.serverName}, session=${sessionKey}. After independently confirming it stopped, use /eigenflux --server ${this.config.serverName} feed-recover ${runId}.`);
+          }
+          if (!cancellationRequested && (timedOut || Date.now() - submittedAt >= SUBAGENT_TOTAL_WAIT_TIMEOUT_MS)) {
+            cancellationAttempted = true;
             cancellationRequested = await Promise.race([this.tryCancelRun(sessionKey, runId), stopped]);
           }
+          await Promise.race([new Promise<void>(resolve => {
+            const untilDeadline = Math.max(0, submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now());
+            const pauseMs = cancellationAttempted ? FEED_OBSERVATION_PAUSE_MS : Math.min(FEED_OBSERVATION_PAUSE_MS, untilDeadline);
+            timer = setTimeout(resolve, pauseMs);
+            timer.unref?.();
+          }), stopped]);
         } catch (error) {
-          if (signal.aborted) break;
-          this.logger.warn(`Feed completion unavailable for run_id=${runId}: ${formatError(error)}`);
+          if (!signal.aborted && !observationEnded.signal.aborted) throw error;
+        } finally {
+          signal.removeEventListener('abort', stop);
+          observationEnded.signal.removeEventListener('abort', stop);
+          if (timer) clearTimeout(timer);
         }
-        await Promise.race([new Promise<void>(resolve => {
-          timer = setTimeout(resolve, FEED_OBSERVATION_PAUSE_MS);
-          timer.unref?.();
-        }), stopped]);
-      } catch (error) {
-        if (!signal.aborted) throw error;
-      } finally {
-        signal.removeEventListener('abort', stop);
-        if (timer) clearTimeout(timer);
       }
+      if (terminalResult) return terminalResult;
+      return {status: 'error', unconfirmed: observationEnded.signal.aborted, error: observationEnded.signal.aborted
+        ? 'Owner confirmed the unobservable run stopped' : 'Feed observation stopped during shutdown'};
+    } finally {
+      if (taskProbe) clearInterval(taskProbe);
+      this.heldFeedRuns.delete(runId);
     }
-    return {status: 'error', error: 'Feed observation stopped during shutdown'};
   }
 
   /** Best-effort true cancellation after either queue or execution timeout. */
