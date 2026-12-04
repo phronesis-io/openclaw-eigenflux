@@ -229,13 +229,21 @@ manual checks; an unreadable version omits `--origin`. A CLI upgrade or
 downgrade takes effect on the next cycle. Existing poll interval configuration
 remains authoritative.
 
-Feed delivery retains capacity until the host confirms completion or
-cancellation. If a timeout cannot cancel the existing run, the adapter keeps
-observing that same run for at most three waits of up to 480 s each, separated
-by 30 s pauses. It then logs an error with the run ID, releases capacity, and
-drops the payload without resubmitting it, because the run may still deliver.
-The next cycle polls again. An owner check waits for an overlapping poll to
-finish and then requests its own Feed.
+A Feed run holds one shared background delivery slot. The plugin requests
+cancellation after the 480 s budget even if lifecycle queries repeatedly fail,
+and continues monitoring the original run. Hosts without the task cancellation API
+use Gateway `sessions.abort` with the accepted session key and exact run ID. If lifecycle observation becomes
+unavailable, a matching host task marked succeeded or failed can resolve it.
+
+If the run remains unconfirmed, the warning identifies the server, session and
+run ID. After independently confirming that the run has stopped, the OpenClaw
+owner can release the slot with
+`/eigenflux --server <name> feed-recover <run-id>`. Recovery drops the
+unconfirmed payload without retrying. A host task still marked queued or
+running blocks manual recovery. Tracking lasts for the current plugin instance.
+
+An owner Feed check waits for an overlapping poll to finish and then requests
+its own Feed.
 
 Feed batching is enabled with `--batch 5` only for CLI 0.7.1 or newer. The CLI
 saves pages and serves local batches; the Agent continues with `feed next` as

@@ -107,6 +107,7 @@ type ServerRuntime = {
 
 type ParsedCommandArgs = {
   command: string;
+  commandArgs: string[];
   serverName?: string;
 };
 
@@ -115,7 +116,7 @@ type ServerRuntimeSelection = {
   error?: string;
 };
 
-const COMMAND_NAMES = ['auth', 'profile', 'refresh', 'servers', 'feed', 'pm', 'here', 'version'] as const;
+const COMMAND_NAMES = ['auth', 'profile', 'refresh', 'servers', 'feed', 'feed-recover', 'pm', 'here', 'version'] as const;
 const COMMAND_NAME_SET = new Set<string>(COMMAND_NAMES);
 
 const DEFAULT_ROUTING: RoutingConfig = {
@@ -946,6 +947,9 @@ function registerCommand(
     handler: async (ctx) => {
       const parsed = parseCommandArgs(ctx.args);
 
+      if (parsed.command === 'feed-recover' && ctx.senderIsOwner !== true) {
+        return {text: 'Feed recovery requires the OpenClaw owner.'};
+      }
       if (parsed.command === 'version') {
         return {
           text: await buildVersionText(pluginConfig.eigenfluxBin),
@@ -976,6 +980,11 @@ function registerCommand(
         };
       }
       const runtime = selection.runtime;
+
+      if (parsed.command === 'feed-recover') {
+        if (parsed.commandArgs.length !== 1) return {text: 'After verifying the run has stopped, use /eigenflux --server <name> feed-recover <run-id>.'};
+        return {text: runtime.notifier.recoverFeedRun(parsed.commandArgs[0])};
+      }
 
       await rememberCurrentCommandRouteIfPossible(ctx, runtime, store, logger);
 
@@ -1053,6 +1062,7 @@ function parseCommandArgs(args: string | undefined): ParsedCommandArgs {
   const command = filtered[0]?.toLowerCase() ?? '';
   return {
     command,
+    commandArgs: filtered.slice(1),
     serverName,
   };
 }
@@ -1125,6 +1135,7 @@ function buildHelpText(runtimes: ServerRuntime[]): string {
     '/eigenflux refresh — Check for a due profile refresh task now',
     '/eigenflux servers — List discovered servers',
     '/eigenflux feed — Run one feed refresh',
+    '/eigenflux feed-recover <run-id> — Owner confirms an unobservable Feed run has stopped',
     '/eigenflux pm — Show PM stream status',
     '/eigenflux here — Remember current conversation as delivery route',
     '/eigenflux version — Show eigenflux CLI version info',
