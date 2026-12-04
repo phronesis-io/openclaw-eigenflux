@@ -13,6 +13,9 @@ jest.mock('./session-route-memory', () => ({
 
 import { EigenFluxNotifier } from './notifier';
 
+const gatewayCall = jest.fn();
+jest.mock('openclaw/plugin-sdk/gateway-runtime', () => ({callGatewayFromCli: gatewayCall}));
+
 const sessionStoreSdkMock: {
   updateLastRoute?: jest.Mock;
   deliveryContextFromSession?: jest.Mock;
@@ -1310,3 +1313,26 @@ test('Feed enforces its initial deadline when the host ignores the wait timeout'
     expect(await delivery).toBe(false);
   } finally { jest.useRealTimers(); }
 });
+
+test.each(['aborted', 'no-active-run', 'wrong-id', 'denied'])(
+  'Feed Gateway cancellation keeps observing the accepted run for response %s', async response => {
+    jest.useFakeTimers();
+    const run = jest.fn().mockResolvedValue({runId: 'only-this-run', sessionKey: 'agent:main:isolated'});
+    const waitForRun = jest.fn().mockResolvedValueOnce({status: 'timeout'}).mockResolvedValueOnce({status: 'pending'})
+      .mockResolvedValue({status: 'error', stopReason: 'rpc', endedAt: 1234});
+    if (response === 'denied') gatewayCall.mockRejectedValueOnce(new Error('forbidden'));
+    else gatewayCall.mockResolvedValueOnce({status: response === 'wrong-id' ? 'aborted' : response,
+      abortedRunId: response === 'wrong-id' ? 'other' : response === 'aborted' ? 'only-this-run' : null});
+    const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}} as any}), createLogger(), createConfig());
+    try {
+      let settled = false;
+      const outcome = notifier.deliver('feed', {lane: 'subagent'}).catch(error => error).finally(() => {settled = true;});
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(gatewayCall).toHaveBeenCalledWith('sessions.abort', expect.any(Object),
+        {key: 'agent:main:isolated', runId: 'only-this-run'}, {progress: false});
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect((await outcome).name).toBe('UnconfirmedFeedDeliveryError');
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
