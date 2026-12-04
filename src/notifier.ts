@@ -29,6 +29,8 @@ type SessionStoreEntryLike = {
   [key: string]: unknown;
 };
 
+type FeedWaitResult = {status: 'ok' | 'error' | 'timeout'; error?: string; unconfirmed?: boolean};
+
 type EigenFluxRuntimeApi = {
   subagent?: {
     run?: (params: {
@@ -39,7 +41,7 @@ type EigenFluxRuntimeApi = {
       /** Queue lane for this run. Background deliveries use a dedicated lane so a
        *  slow/stuck run never blocks the user's interactive (per-chat) lane. */
       lane?: string;
-    }) => Promise<{ runId: string }>;
+    }) => Promise<{ runId: string; sessionKey?: string }>;
     waitForRun?: (params: {
       runId: string;
       timeoutMs?: number;
@@ -783,7 +785,7 @@ export class EigenFluxNotifier {
       if (typeof runtimeSubagent.waitForRun === 'function') {
         const waited: { status: 'ok' | 'error' | 'timeout'; error?: string; unconfirmed?: boolean } =
           lane === 'subagent'
-            ? await this.waitForFeedRun(route.sessionKey, runId, submittedAt)
+            ? await this.waitForFeedRun(submitted.sessionKey ?? route.sessionKey, runId, submittedAt)
             : await this.waitForRunFromExecutionStart(route.sessionKey, runId);
         if (waited.status === 'error') {
           return {
@@ -843,6 +845,25 @@ export class EigenFluxNotifier {
     return waitForRun({ runId, timeoutMs });
   }
 
+  private async observeFeedRun(runId: string, timeoutMs: number): Promise<FeedWaitResult> {
+    const waitForRun = this.runtime.subagent?.waitForRun;
+    if (!waitForRun) throw new Error('Feed lifecycle observation unavailable');
+    const result = await waitForRun({runId, timeoutMs}) as {
+      status: string; error?: string; stopReason?: string; endedAt?: number; retryableTransportError?: boolean;
+    };
+    if (result.stopReason === 'rpc' && typeof result.endedAt === 'number') {
+      // Suppress scheduler resubmission of the payload whose run was stopped.
+      return {status: 'error', error: 'Host stopped the Feed run', unconfirmed: true};
+    }
+    if (result.retryableTransportError || result.status === 'pending') {
+      throw new Error(result.error || 'Feed run has no terminal result yet');
+    }
+    if (result.status === 'ok' || result.status === 'error' || result.status === 'timeout') {
+      return {status: result.status, error: result.error};
+    }
+    throw new Error('Unknown Feed lifecycle status');
+  }
+
   private feedTaskState(sessionKey: string, runId: string): string | undefined {
     try {
       return this.runtime.tasks?.runs?.bindSession?.({sessionKey}).list()
@@ -872,7 +893,7 @@ export class EigenFluxNotifier {
     let cancellationRequested = false;
     let cancellationAttempted = false;
     const observationEnded = new AbortController();
-    let terminalResult: {status: 'ok' | 'error'; error?: string} | undefined;
+    let terminalResult: {status: 'ok' | 'error'; error?: string; unconfirmed?: boolean} | undefined;
     let taskProbe: NodeJS.Timeout | undefined;
     const probe = () => {
       const state = this.feedTaskState(sessionKey, runId);
@@ -895,7 +916,7 @@ export class EigenFluxNotifier {
           try {
             const remaining = submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now();
             const timeoutMs = cancellationAttempted ? SUBAGENT_TOTAL_WAIT_TIMEOUT_MS : Math.max(1, remaining);
-            const wait = this.waitForRunFromExecutionStart(sessionKey, runId, timeoutMs);
+            const wait = this.observeFeedRun(runId, timeoutMs);
             // Bound the initial observation even when the gateway ignores timeoutMs.
             let expired = false;
             const deadline = !cancellationAttempted && new Promise<{status: 'timeout'}>(resolve => {
@@ -905,13 +926,13 @@ export class EigenFluxNotifier {
             if (deadline) {
               void wait.then(result => {
                 if (expired && result.status !== 'timeout') {
-                  terminalResult = {status: result.status, error: result.error};
+                  terminalResult = {...result, status: result.status};
                   observationEnded.abort();
                 }
               }, () => {});
             }
             const result = await Promise.race(deadline ? [wait, stopped, deadline] : [wait, stopped]);
-            if (result.status !== 'timeout') return {status: result.status, error: result.error};
+            if (result.status !== 'timeout') return {...result, status: result.status};
             timedOut = true;
           } catch (error) {
             if (signal.aborted || observationEnded.signal.aborted) break;
@@ -926,7 +947,7 @@ export class EigenFluxNotifier {
           }
           if (!cancellationRequested && (timedOut || Date.now() - submittedAt >= SUBAGENT_TOTAL_WAIT_TIMEOUT_MS)) {
             cancellationAttempted = true;
-            cancellationRequested = await Promise.race([this.tryCancelRun(sessionKey, runId), stopped]);
+            cancellationRequested = await Promise.race([this.tryCancelFeedRun(sessionKey, runId), stopped]);
           }
           await Promise.race([new Promise<void>(resolve => {
             const untilDeadline = Math.max(0, submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now());
@@ -948,6 +969,25 @@ export class EigenFluxNotifier {
     } finally {
       if (taskProbe) clearInterval(taskProbe);
       this.heldFeedRuns.delete(runId);
+    }
+  }
+
+  private async tryCancelFeedRun(sessionKey: string, runId: string): Promise<boolean> {
+    if (!sessionKey.trim() || !runId?.trim()) return false;
+    if (typeof this.runtime.tasks?.runs?.bindSession === 'function') {
+      return this.tryCancelRun(sessionKey, runId);
+    }
+    try {
+      const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime');
+      const result = await callGatewayFromCli(
+        'sessions.abort', {timeout: String(COMMAND_TIMEOUT_MS), json: true},
+        {key: sessionKey, runId}, {progress: false}
+      );
+      this.logger.warn(`Feed Gateway abort: run_id=${runId}, status=${result.status}`);
+      return result.status === 'aborted' && result.abortedRunId === runId;
+    } catch (error) {
+      this.logger.warn(`Feed Gateway abort failed for run_id=${runId}: ${formatError(error)}`);
+      return false;
     }
   }
 

@@ -231,7 +231,8 @@ remains authoritative.
 
 A Feed run holds one shared background delivery slot. The plugin requests
 cancellation after the 480 s budget even if lifecycle queries repeatedly fail,
-and continues monitoring the original run. If lifecycle observation becomes
+and continues monitoring the original run. Hosts without the task cancellation API
+use Gateway `sessions.abort` with the accepted session key and exact run ID. If lifecycle observation becomes
 unavailable, a matching host task marked succeeded or failed can resolve it.
 
 If the run remains unconfirmed, the warning identifies the server, session and
