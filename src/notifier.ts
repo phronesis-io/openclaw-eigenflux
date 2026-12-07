@@ -807,7 +807,7 @@ export class EigenFluxNotifier {
             error:
               (waited.error ??
                 `subagent completion wait timed out after ${Math.round(SUBAGENT_TOTAL_WAIT_TIMEOUT_MS / 1000)}s`) +
-              (cancelled ? '; run cancelled' : '; cancellation unavailable or failed'),
+              (cancelled === true ? '; run cancelled' : '; cancellation unavailable or failed'),
           };
         }
       }
@@ -890,11 +890,12 @@ export class EigenFluxNotifier {
     submittedAt: number
   ): Promise<{status: 'ok' | 'error'; error?: string; unconfirmed?: boolean}> {
     const signal = this.feedObservation.signal;
-    let cancellationRequested = false;
-    let cancellationAttempted = false;
+    let cancellation: 'idle' | 'requesting' | 'accepted' | 'retry' = 'idle';
     const observationEnded = new AbortController();
     let terminalResult: {status: 'ok' | 'error'; error?: string; unconfirmed?: boolean} | undefined;
     let taskProbe: NodeJS.Timeout | undefined;
+    const finish = (result: {status: 'ok' | 'error'; error?: string; unconfirmed?: boolean}) =>
+      (cancellation === 'accepted' || cancellation === 'requesting') && result.status === 'error' ? {...result, unconfirmed: true} : result;
     const probe = () => {
       const state = this.feedTaskState(sessionKey, runId);
       if (state === 'succeeded') terminalResult = {status: 'ok'};
@@ -915,11 +916,11 @@ export class EigenFluxNotifier {
           let timedOut = false;
           try {
             const remaining = submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now();
-            const timeoutMs = cancellationAttempted ? SUBAGENT_TOTAL_WAIT_TIMEOUT_MS : Math.max(1, remaining);
+            const timeoutMs = cancellation !== 'idle' ? SUBAGENT_TOTAL_WAIT_TIMEOUT_MS : Math.max(1, remaining);
             const wait = this.observeFeedRun(runId, timeoutMs);
             // Bound the initial observation even when the gateway ignores timeoutMs.
             let expired = false;
-            const deadline = !cancellationAttempted && new Promise<{status: 'timeout'}>(resolve => {
+            const deadline = cancellation === 'idle' && new Promise<{status: 'timeout'}>(resolve => {
               timer = setTimeout(() => { expired = true; resolve({status: 'timeout'}); }, timeoutMs);
               timer.unref?.();
             });
@@ -932,7 +933,7 @@ export class EigenFluxNotifier {
               }, () => {});
             }
             const result = await Promise.race(deadline ? [wait, stopped, deadline] : [wait, stopped]);
-            if (result.status !== 'timeout') return {...result, status: result.status};
+            if (result.status !== 'timeout') return finish({...result, status: result.status});
             timedOut = true;
           } catch (error) {
             if (signal.aborted || observationEnded.signal.aborted) break;
@@ -945,13 +946,14 @@ export class EigenFluxNotifier {
             this.heldFeedRuns.set(runId, {sessionKey, release: () => observationEnded.abort()});
             this.logger.warn(`Unconfirmed Feed run holds a process-wide background delivery slot: run_id=${runId}, server=${this.config.serverName}, session=${sessionKey}. After independently confirming it stopped, use /eigenflux --server ${this.config.serverName} feed-recover ${runId}.`);
           }
-          if (!cancellationRequested && (timedOut || Date.now() - submittedAt >= SUBAGENT_TOTAL_WAIT_TIMEOUT_MS)) {
-            cancellationAttempted = true;
-            cancellationRequested = await Promise.race([this.tryCancelFeedRun(sessionKey, runId), stopped]);
+          if (cancellation !== 'accepted' && (timedOut || Date.now() - submittedAt >= SUBAGENT_TOTAL_WAIT_TIMEOUT_MS)) {
+            cancellation = 'requesting';
+            const accepted = await Promise.race([this.tryCancelFeedRun(sessionKey, runId), stopped]);
+            cancellation = accepted ? 'accepted' : 'retry';
           }
           await Promise.race([new Promise<void>(resolve => {
             const untilDeadline = Math.max(0, submittedAt + SUBAGENT_TOTAL_WAIT_TIMEOUT_MS - Date.now());
-            const pauseMs = cancellationAttempted ? FEED_OBSERVATION_PAUSE_MS : Math.min(FEED_OBSERVATION_PAUSE_MS, untilDeadline);
+            const pauseMs = cancellation !== 'idle' ? FEED_OBSERVATION_PAUSE_MS : Math.min(FEED_OBSERVATION_PAUSE_MS, untilDeadline);
             timer = setTimeout(resolve, pauseMs);
             timer.unref?.();
           }), stopped]);
@@ -963,7 +965,7 @@ export class EigenFluxNotifier {
           if (timer) clearTimeout(timer);
         }
       }
-      if (terminalResult) return terminalResult;
+      if (terminalResult) return finish(terminalResult);
       return {status: 'error', unconfirmed: observationEnded.signal.aborted, error: observationEnded.signal.aborted
         ? 'Owner confirmed the unobservable run stopped' : 'Feed observation stopped during shutdown'};
     } finally {
@@ -975,7 +977,8 @@ export class EigenFluxNotifier {
   private async tryCancelFeedRun(sessionKey: string, runId: string): Promise<boolean> {
     if (!sessionKey.trim() || !runId?.trim()) return false;
     if (typeof this.runtime.tasks?.runs?.bindSession === 'function') {
-      return this.tryCancelRun(sessionKey, runId);
+      const outcome = await this.tryCancelRun(sessionKey, runId);
+      if (outcome !== 'not-found') return outcome;
     }
     try {
       const { callGatewayFromCli } = await import('openclaw/plugin-sdk/gateway-runtime');
@@ -992,7 +995,7 @@ export class EigenFluxNotifier {
   }
 
   /** Best-effort true cancellation after either queue or execution timeout. */
-  private async tryCancelRun(sessionKey: string, runId: string): Promise<boolean> {
+  private async tryCancelRun(sessionKey: string, runId: string): Promise<boolean | 'not-found'> {
     const runs = this.runtime.tasks?.runs;
     if (!runs || typeof runs.bindSession !== 'function') {
       this.logger.warn(
@@ -1007,14 +1010,14 @@ export class EigenFluxNotifier {
         this.logger.warn(
           `tryCancelRun: no task found for run_id=${runId} on session=${sessionKey}; cannot cancel`
         );
-        return false;
+        return 'not-found';
       }
       const result = await bound.cancel({ taskId: task.id, cfg: this.api.config });
       this.logger.warn(
         `Background run cancellation result: run_id=${runId}, task_id=${task.id}, ` +
         `found=${result.found}, cancelled=${result.cancelled}`
       );
-      return result.cancelled;
+      return result.found === false ? 'not-found' : result.cancelled;
     } catch (error) {
       this.logger.warn(`tryCancelRun failed for run_id=${runId}: ${formatError(error)}`);
       return false;

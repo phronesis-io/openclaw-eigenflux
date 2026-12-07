@@ -1,9 +1,11 @@
 import type {OpenClawPluginApi} from 'openclaw/plugin-sdk';
 import {EigenFluxNotifier} from './notifier';
 import {Logger} from './logger';
-import {UnconfirmedFeedDeliveryError} from './feed-push-scheduler';
+import {FeedPushScheduler, UnconfirmedFeedDeliveryError} from './feed-push-scheduler';
 
 jest.mock('openclaw/plugin-sdk/session-store-runtime', () => ({}));
+const gatewayCall = jest.fn();
+jest.mock('openclaw/plugin-sdk/gateway-runtime', () => ({callGatewayFromCli: gatewayCall}));
 
 function setup() {
   const run = jest.fn(async ({message}: {message: string}) => ({runId: message}));
@@ -15,11 +17,11 @@ function setup() {
   const cancel = jest.fn();
   const runtime = {subagent: {run, waitForRun}, tasks: {runs: {bindSession: () => ({list, cancel})}}};
   const logger = new Logger({info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn()});
-  return {run, list, cancel, waitForRun, notifier: new EigenFluxNotifier({runtime, config: {}} as unknown as OpenClawPluginApi, logger,
+  return {run, list, cancel, waitForRun, logger, notifier: new EigenFluxNotifier({runtime, config: {}} as unknown as OpenClawPluginApi, logger,
     {serverName: 'test', sessionKey: 'agent:main:main', agentId: 'main', openclawCliBin: 'openclaw'})};
 }
 
-beforeEach(() => jest.useFakeTimers());
+beforeEach(() => { jest.useFakeTimers(); gatewayCall.mockReset(); });
 afterEach(() => jest.useRealTimers());
 
 test('a retained terminal task for the same run unblocks a queued PM after the lifecycle result expires', async () => {
@@ -91,4 +93,97 @@ test('a late completion from the original gateway wait still resolves the held r
   expect(waitForRun).toHaveBeenCalledTimes(2);
   complete({status: 'ok'});
   await expect(feed).resolves.toBe(true);
+});
+
+describe('Feed cancellation through the delivery scheduler', () => {
+  const sessionKey = 'agent:main:feed';
+  const running = {id: 'task', runId: 'feed', status: 'running'};
+  function setupScheduler() {
+    const host = setup();
+    const scheduler = new FeedPushScheduler({
+      isBusy: async () => false,
+      pushNow: async prompt => {
+        const delivered = await host.notifier.deliver(prompt, {lane: 'subagent', persistentSessionKey: sessionKey, silent: true});
+        if (!delivered) throw new Error('Feed delivery was not accepted');
+      },
+      serverName: 'test',
+      logger: host.logger,
+    });
+    return {...host, scheduler};
+  }
+
+  test.each(['lifecycle error', 'failed task'])('does not resubmit after SDK cancellation followed by %s', async source => {
+    const {run, list, cancel, waitForRun, scheduler} = setupScheduler();
+    list.mockReturnValue([running]);
+    cancel.mockResolvedValue({found: true, cancelled: true});
+    waitForRun.mockResolvedValueOnce({status: 'timeout'}).mockResolvedValue({status: 'error'});
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    if (source === 'failed task') {
+      list.mockReturnValue([{...running, status: 'failed'}]);
+      waitForRun.mockImplementation(() => new Promise(() => {}));
+    }
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(scheduler.hasPending()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(gatewayCall).not.toHaveBeenCalled();
+  });
+
+  test('a failure reported while SDK cancellation is pending does not resubmit the payload', async () => {
+    const {run, list, cancel, waitForRun, scheduler} = setupScheduler();
+    list.mockReturnValue([running]);
+    cancel.mockReturnValue(new Promise(() => {}));
+    waitForRun.mockResolvedValueOnce({status: 'timeout'});
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    list.mockReturnValue([{...running, status: 'failed'}]);
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(scheduler.hasPending()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(gatewayCall).not.toHaveBeenCalled();
+  });
+
+  test.each(['missing task', 'task disappeared during cancel'])('uses a run-scoped Gateway abort for %s', async reason => {
+    const {run, list, cancel, waitForRun, scheduler} = setupScheduler();
+    list.mockReturnValue(reason === 'missing task' ? [] : [running]);
+    cancel.mockResolvedValue({found: false, cancelled: false});
+    gatewayCall.mockResolvedValue({status: 'aborted', abortedRunId: 'feed'});
+    waitForRun.mockResolvedValueOnce({status: 'timeout'}).mockResolvedValue({status: 'error'});
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(cancel).toHaveBeenCalledTimes(reason === 'missing task' ? 0 : 1);
+    expect(gatewayCall).toHaveBeenCalledTimes(1);
+    expect(gatewayCall).toHaveBeenCalledWith('sessions.abort', expect.any(Object), {key: sessionKey, runId: 'feed'}, expect.any(Object));
+    expect(scheduler.hasPending()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test('an SDK authorization denial does not trigger a Gateway abort', async () => {
+    const {run, list, cancel, waitForRun, scheduler} = setupScheduler();
+    list.mockReturnValue([running]);
+    cancel.mockRejectedValue(new Error('permission denied'));
+    waitForRun.mockResolvedValueOnce({status: 'timeout'}).mockResolvedValue({status: 'ok'});
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(gatewayCall).not.toHaveBeenCalled();
+    expect(scheduler.hasPending()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test('ordinary failure before cancellation is eligible for one scheduler retry', async () => {
+    const {run, cancel, waitForRun, scheduler} = setupScheduler();
+    waitForRun.mockResolvedValueOnce({status: 'error'}).mockResolvedValueOnce({status: 'ok'});
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(scheduler.hasPending()).toBe(true);
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(scheduler.hasPending()).toBe(false);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(gatewayCall).not.toHaveBeenCalled();
+  });
 });

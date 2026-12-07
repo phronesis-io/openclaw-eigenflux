@@ -1269,9 +1269,9 @@ test('Feed waits for a terminal result after the host accepts cancellation', asy
   const tasks = {runs: {bindSession: () => ({list: () => [{id: 'task', runId: 'pending-cancel'}], cancel})}};
   const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}, tasks} as any}), createLogger(), createConfig());
   try {
-    const delivery = notifier.deliver('payload', {lane: 'subagent'});
+    const delivery = expect(notifier.deliver('payload', {lane: 'subagent'})).rejects.toMatchObject({name: 'UnconfirmedFeedDeliveryError'});
     await jest.advanceTimersByTimeAsync(60_000);
-    expect(await delivery).toBe(false);
+    await delivery;
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(waitForRun).toHaveBeenCalledTimes(3);
     expect(run).toHaveBeenCalledTimes(1);
@@ -1286,14 +1286,14 @@ test('Feed requests cancellation at its deadline when lifecycle queries keep fai
   const tasks = {runs: {bindSession: () => ({list: () => [{id: 'task', runId: 'offline'}], cancel})}};
   const notifier = new EigenFluxNotifier(createApi({runtime: {subagent: {run, waitForRun}, tasks} as any}), createLogger(), createConfig());
   try {
-    const delivery = notifier.deliver('payload', {lane: 'subagent'});
+    const delivery = expect(notifier.deliver('payload', {lane: 'subagent'})).rejects.toMatchObject({name: 'UnconfirmedFeedDeliveryError'});
     await jest.advanceTimersByTimeAsync(479_999);
     expect(cancel).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1);
     expect(cancel).toHaveBeenCalledTimes(1);
     waitForRun.mockResolvedValue({status: 'error', error: 'cancelled'});
     await jest.advanceTimersByTimeAsync(30_000);
-    expect(await delivery).toBe(false);
+    await delivery;
     expect(run).toHaveBeenCalledTimes(1);
   } finally { jest.useRealTimers(); }
 });
