@@ -112,6 +112,23 @@ describe('Feed cancellation through the delivery scheduler', () => {
     return {...host, scheduler};
   }
 
+  test('a cancelled task releases the waiting PM without retrying Feed when lifecycle observation stalls', async () => {
+    const {run, list, waitForRun, notifier, scheduler} = setupScheduler();
+    waitForRun.mockRejectedValueOnce(new Error('gateway unavailable'))
+      .mockImplementation(({runId}) => runId === 'feed' ? new Promise(() => {}) : Promise.resolve({status: 'ok'}));
+    scheduler.schedule('feed');
+    await jest.advanceTimersByTimeAsync(0);
+    const pm = notifier.deliver('pm', {persistentSessionKey: 'agent:main:pm', silent: true});
+    list.mockReturnValue([{...running, runId: 'other', status: 'cancelled'}]);
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    list.mockReturnValue([{...running, status: 'cancelled'}]);
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(scheduler.hasPending()).toBe(false);
+    await expect(pm).resolves.toBe(true);
+    expect(run.mock.calls.map(([params]) => params.message)).toEqual(['feed', 'pm']);
+  });
+
   test.each(['lifecycle error', 'failed task'])('does not resubmit after SDK cancellation followed by %s', async source => {
     const {run, list, cancel, waitForRun, scheduler} = setupScheduler();
     list.mockReturnValue([running]);

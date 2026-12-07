@@ -899,6 +899,7 @@ export class EigenFluxNotifier {
     const probe = () => {
       const state = this.feedTaskState(sessionKey, runId);
       if (state === 'succeeded') terminalResult = {status: 'ok'};
+      if (state === 'cancelled') terminalResult = {status: 'error', error: 'Host task cancelled', unconfirmed: true};
       if (state === 'failed') terminalResult = {status: 'error', error: 'Host task failed'};
       if (terminalResult) observationEnded.abort();
     };
